@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 
-export const version = '1.2.0';
+export const version = '1.2.1';
 export function create({ chromium, z, state, BASE, defaults }) {
 const LIST = path.join(BASE, 'profiles.json');
 const START = 'https://seller-jp.tiktok.com/homepage?shop_region=JP';
@@ -84,7 +84,7 @@ const RO = { readOnlyHint: true, openWorldHint: true };
 const ACT = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
 
 tool('list_profiles', 'ショップ別プロファイルの一覧と、いま開いているかを返す。', {}, { readOnlyHint: true }, async () =>
-  text(load().map(p => `${p.name}（${p.id}）: ${open.has(p.id) ? '開いている ' + (open.get(p.id).page?.url() || '') : '閉じている'}`).join('\n')));
+  text(load().map(p => `${p.name}（${p.id}）: ${open.has(p.id) ? '開いている ' + (open.get(p.id).page?.url() || '') : '閉じている'}`).join('\n') + `\nShop Browser ${version}`));
 
 tool('add_profile', '新しいショップ用のプロファイルを追加する。ログインは他と完全に分かれる。', {
   id: z.string().regex(/^[a-z0-9-]{1,30}$/).describe('半角英小文字・数字・ハイフン'), name: z.string().min(1).max(40), start_url: z.string().url().optional(),
