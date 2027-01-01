@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 
-export const version = '1.2.1';
+export const version = '1.3.0';
 export function create({ chromium, z, state, BASE, defaults }) {
 const LIST = path.join(BASE, 'profiles.json');
 const START = 'https://seller-jp.tiktok.com/homepage?shop_region=JP';
@@ -25,28 +25,62 @@ const frontPid = async () => Number(await jxa('$.NSWorkspace.sharedWorkspace.fro
 const APP = pid => `var a=$.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid});`;
 const hideApp = pid => jxa(APP(pid) + 'a.hide;1');
 const showApp = pid => jxa(APP(pid) + 'a.unhide;a.activateWithOptions(3);1');
-const focusApp = pid => jxa(APP(pid) + 'a.activateWithOptions(2);1');
 function chromePid(id) { try { return Number(fs.readlinkSync(path.join(BASE, 'profiles', id, 'SingletonLock')).split('-').pop()) || 0; } catch { return 0; } }
-// 操作の前に前面だったアプリを覚え、専用ブラウザが前に出てきたら隠して元に戻す
+const { open, starting } = state;
+// 見張り役: 操作中はずっと、専用ブラウザが画面に出たらすぐ隠し、使っていたアプリへ戻す。出ていた時間も測る
+const guards = new Map(), stats = new Map(); // id -> 見張り / 直近の実測
+const guardCode = (flag, lock) => `ObjC.import('AppKit');
+var ws=$.NSWorkspace.sharedWorkspace,fm=$.NSFileManager.defaultManager;
+function app(p){return $.NSRunningApplication.runningApplicationWithProcessIdentifier(p)}
+function front(){var f=ws.frontmostApplication;return Number(f.processIdentifier)||0}
+function pid(){var l=fm.destinationOfSymbolicLinkAtPathError(${JSON.stringify(lock)},null);var s=l&&l.js;return s?Number(String(s).split('-').pop())||0:0}
+var t0=Date.now(),prev=t0,last=front(),vis=0,top=0,hides=0;if(last===pid())last=0;
+while(Date.now()-t0<180000&&fm.fileExistsAtPath(${JSON.stringify(flag)})){
+var now=Date.now(),dt=now-prev;prev=now;var p=pid(),f=front();
+if(p){var a=app(p),b='';try{b=String(a.bundleIdentifier.js||'')}catch(e){}
+if(b.indexOf('com.google.')===0){if(f===p)top+=dt;
+if(!a.hidden){vis+=dt;a.hide;hides++;if(f===p&&last)app(last).activateWithOptions(2)}}}
+if(f&&f!==p)last=f;
+$.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.03));
+if(Date.now()-now<15)$.NSThread.sleepForTimeInterval(0.03)}
+JSON.stringify({visible:vis,front:top,hides:hides})`;
+function startGuard(id) {
+  let g = guards.get(id);
+  if (g) { clearTimeout(g.timer); g.n++; return; }
+  const flag = path.join(BASE, `guard-${id}`); fs.writeFileSync(flag, '');
+  g = { n: 1, flag };
+  g.done = new Promise(res => execFile(OSA, ['-l', 'JavaScript', '-e', guardCode(flag, path.join(BASE, 'profiles', id, 'SingletonLock'))], { timeout: 190000 }, (e, out) => { stats.set(id, e ? '測定できず: ' + String(e.message).split('\n').pop().slice(0, 120) : String(out).trim()); res(); }));
+  guards.set(id, g);
+}
+async function stopGuard(id) {
+  const g = guards.get(id); if (!g) return;
+  clearTimeout(g.timer); guards.delete(id); fs.rmSync(g.flag, { force: true }); await g.done;
+}
+function releaseGuard(id) { // 遅れて前に出てくることがあるので、少し長めに見張る
+  const g = guards.get(id); if (!g || --g.n > 0) return;
+  g.timer = setTimeout(() => stopGuard(id), 2500); g.timer.unref?.();
+}
 async function quietly(id, fn) {
   if (!OSA) return fn();
-  const before = await frontPid(), mine = chromePid(id);
-  if (mine && before === mine) return fn(); // 利用者が今そのウィンドウを使っている
-  try { return await fn(); }
-  finally {
-    const pid = chromePid(id);
-    if (pid && await frontPid() === pid) { await hideApp(pid); if (before) await focusApp(before); }
-  }
+  const s = open.get(id), mine = chromePid(id);
+  if (s && mine && await frontPid() === mine) return fn(); // 利用者が今そのウィンドウを使っている
+  if (s?.shown && /\/login/.test(s.page?.url() || '')) return fn(); // ログイン待ちで出してあるウィンドウは隠さない
+  if (s) s.shown = false;
+  startGuard(id);
+  try { return await fn(); } finally { releaseGuard(id); }
 }
 
-const { open, starting } = state;
 async function session(p) {
   if (open.has(p.id)) return open.get(p.id);
   if (!starting.has(p.id)) starting.set(p.id, launch(p).finally(() => starting.delete(p.id)));
   return starting.get(p.id);
 }
 async function launch(p) {
-  const opts = { headless: process.env.SHOP_BROWSER_HEADLESS === '1', chromiumSandbox: process.env.SHOP_BROWSER_NOSANDBOX !== '1', viewport: null, args: ['--window-size=1360,900'] };
+  const opts = { headless: process.env.SHOP_BROWSER_HEADLESS === '1', chromiumSandbox: process.env.SHOP_BROWSER_NOSANDBOX !== '1', viewport: null,
+    // 閉じるとき消える種類のログイン情報も、次に開いたときに引き継ぐ
+    args: ['--window-size=1360,900', '--restore-last-session'],
+    // 保存したパスワードとログイン情報は、macOSのキーチェーンの鍵で暗号化する
+    ...(process.platform === 'darwin' ? { ignoreDefaultArgs: ['--use-mock-keychain'] } : {}) };
   if (process.env.SHOP_BROWSER_EXE) opts.executablePath = process.env.SHOP_BROWSER_EXE; else opts.channel = 'chrome';
   let ctx;
   try { ctx = await chromium.launchPersistentContext(path.join(BASE, 'profiles', p.id), opts); }
@@ -54,7 +88,11 @@ async function launch(p) {
     if (/ProcessSingleton|already in use|existing browser session|SingletonLock/i.test(e.message)) throw new Error(`${p.name} のウィンドウは別のところで既に開いています。そのウィンドウを閉じてからやり直してください。`);
     throw e;
   }
-  const s = { ctx, page: ctx.pages()[0] || await ctx.newPage() };
+  // 引き継いだ古いタブは閉じ、1枚だけ残す
+  const keep = ctx.pages()[0] || await ctx.newPage();
+  await keep.waitForTimeout(1500);
+  for (const t of ctx.pages()) if (t !== keep) await t.close().catch(() => {});
+  const s = { ctx, page: keep };
   ctx.on('page', pg => { s.page = pg; pg.on('close', () => { if (s.page === pg) s.page = ctx.pages().at(-1); }); });
   ctx.on('close', () => open.delete(p.id));
   open.set(p.id, s);
@@ -66,6 +104,29 @@ async function current(p) {
   if (!s.page || s.page.isClosed()) s.page = s.ctx.pages().at(-1) || await s.ctx.newPage();
   return s.page;
 }
+// --- パスワードをClaudeに見せない・ログインボタンを押させない ---
+const SECRET = e => e.matches?.('input') && (e.type === 'password' || /password|one-time-code/i.test(e.autocomplete || '') || /passw|パスワード|認証コード|verification.?code|otp/i.test([e.name, e.id, e.placeholder, e.getAttribute('aria-label')].join(' ')));
+const SECRET_CSS = ['input[type=password]', 'input[autocomplete*=password i]', 'input[autocomplete=one-time-code]', ...['passw', 'パスワード', '認証コード', 'verification code', 'otp'].flatMap(w => ['name', 'id', 'placeholder', 'aria-label'].map(k => `input[${k}*="${w}" i]`))].join(',');
+const HIDDEN = '（入力欄の中身は非表示）';
+async function maskSnapshot(pg, snap) {
+  const out = []; let skip = -1;
+  for (const line of snap.split('\n')) {
+    const ind = line.search(/\S/);
+    if (skip >= 0) { if (ind > skip) continue; skip = -1; }
+    const m = line.match(/^(\s*- textbox\b.*?\[ref=(\w+)\](?: \[[^\]]*\])*)(:.*)?$/);
+    if (m && m[3] !== undefined) {
+      const hide = await pg.locator(`aria-ref=${m[2]}`).evaluate(SECRET, undefined, { timeout: 3000 }).catch(() => true);
+      if (hide) { out.push(`${m[1]}: ${HIDDEN}`); skip = ind; continue; }
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+async function passwordFilled(pg) {
+  for (const f of pg.frames()) if (await f.evaluate(css => [...document.querySelectorAll(css)].some(e => e.offsetParent && (e.value || e.matches(':autofill'))), SECRET_CSS).catch(() => false)) return true;
+  return false;
+}
+const ASK = 'パスワードが入っている画面です。ログインのボタンは押しません。show_window で表示し、ユーザー本人に押してもらってください。';
 const settle = async pg => { await pg.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {}); await pg.waitForTimeout(1200); };
 const head = async (p, pg) => `【${p.name}】${await pg.title().catch(() => '')}\n${pg.url()}`;
 const text = t => ({ content: [{ type: 'text', text: t }] });
@@ -76,7 +137,7 @@ const ref = z.string().regex(/^[a-z0-9]+$/i).describe('snapshot に出た要素�
 const tools = [];
 function tool(name, description, shape, annotations, fn) {
   tools.push({ name, description, inputSchema: z.object(shape), annotations, handler: async a => {
-    if (!a?.profile || name === 'show_window') return fn(a);
+    if (!a?.profile || name === 'show_window' || name === 'hide_window') return fn(a);
     return quietly(find(a.profile).id, () => fn(a));
   } });
 }
@@ -84,7 +145,7 @@ const RO = { readOnlyHint: true, openWorldHint: true };
 const ACT = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
 
 tool('list_profiles', 'ショップ別プロファイルの一覧と、いま開いているかを返す。', {}, { readOnlyHint: true }, async () =>
-  text(load().map(p => `${p.name}（${p.id}）: ${open.has(p.id) ? '開いている ' + (open.get(p.id).page?.url() || '') : '閉じている'}`).join('\n') + `\nShop Browser ${version}`));
+  text(load().map(p => `${p.name}（${p.id}）: ${open.has(p.id) ? '開いている ' + (open.get(p.id).page?.url() || '') : '閉じている'}${stats.has(p.id) ? ' 画面に出た時間 ' + stats.get(p.id) : ''}`).join('\n') + `\nShop Browser ${version}`));
 
 tool('add_profile', '新しいショップ用のプロファイルを追加する。ログインは他と完全に分かれる。', {
   id: z.string().regex(/^[a-z0-9-]{1,30}$/).describe('半角英小文字・数字・ハイフン'), name: z.string().min(1).max(40), start_url: z.string().url().optional(),
@@ -99,12 +160,12 @@ tool('open_page', '指定プロファイルの専用ウィンドウでページ�
   if (!/^https?:\/\//i.test(url)) throw new Error('http か https のURLだけ開けます。');
   await session(p); const pg = await current(p);
   await pg.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 }); await settle(pg);
-  return text(await head(p, pg) + (/\/login/.test(pg.url()) ? '\nログインが必要です。show_window で表示し、ユーザー本人に入力してもらってください。' : ''));
+  return text(await head(p, pg) + (/\/login/.test(pg.url()) ? '\nログインが必要です。show_window で表示し、ユーザー本人にログインしてもらってください（保存済みのパスワードは自動で入ります。初回は貼り付けて「保存」を押してもらいます）。' : ''));
 });
 
 tool('snapshot', 'ページの構造を要素番号つきで返す。click / type_text の前に使う。', { profile, offset: z.number().int().min(0).default(0), max_chars: z.number().int().min(500).max(40000).default(15000) }, RO, async a => {
   const p = find(a.profile), pg = await current(p);
-  return text(await head(p, pg) + '\n\n' + cut(await pg.ariaSnapshot({ mode: 'ai', timeout: 15000 }), a.offset, a.max_chars));
+  return text(await head(p, pg) + '\n\n' + cut(await maskSnapshot(pg, await pg.ariaSnapshot({ mode: 'ai', timeout: 15000 })), a.offset, a.max_chars));
 });
 
 tool('read_text', 'ページの文字だけを返す。', { profile, offset: z.number().int().min(0).default(0), max_chars: z.number().int().min(500).max(40000).default(12000) }, RO, async a => {
@@ -114,20 +175,24 @@ tool('read_text', 'ページの文字だけを返す。', { profile, offset: z.n
 
 tool('screenshot', '見えている範囲を画像で返す。', { profile }, RO, async a => {
   const p = find(a.profile), pg = await current(p);
-  const b = await pg.screenshot({ type: 'jpeg', quality: 70, scale: 'css' });
+  const b = await pg.screenshot({ type: 'jpeg', quality: 70, scale: 'css', mask: pg.frames().map(f => f.locator(SECRET_CSS)), maskColor: '#888888' });
   return { content: [{ type: 'text', text: await head(p, pg) }, { type: 'image', data: b.toString('base64'), mimeType: 'image/jpeg' }] };
 });
 
 tool('click', '要素をクリックする。送信・登録・購入・削除など取り消せないボタンは、ユーザーの承認を得てから押す。', { profile, ref, action_summary: z.string().describe('何をするクリックか') }, ACT, async a => {
   const p = find(a.profile), pg = await current(p);
-  await pg.locator(`aria-ref=${a.ref}`).click({ timeout: 10000 }); await settle(pg);
+  const el = pg.locator(`aria-ref=${a.ref}`);
+  const button = await el.evaluate(e => !!e.closest('button,[role=button],input[type=submit],input[type=button],input[type=image]') || /^(ログイン|サインイン|log ?in|sign ?in|続ける|続行|次へ|continue|next)$/i.test((e.innerText || '').trim()), undefined, { timeout: 10000 });
+  if (button && await passwordFilled(pg)) throw new Error(ASK);
+  await el.click({ timeout: 10000 }); await settle(pg);
   return text(await head(p, await current(p)));
 });
 
 tool('type_text', '入力欄に文字を入れる（既存の文字は置き換え）。パスワード欄には入力できない。', { profile, ref, text: z.string(), press_enter: z.boolean().default(false), action_summary: z.string() }, ACT, async a => {
   const p = find(a.profile), pg = await current(p), el = pg.locator(`aria-ref=${a.ref}`);
-  const secret = await el.evaluate(e => e.type === 'password' || /password|one-time-code/i.test(e.autocomplete || ''), undefined, { timeout: 10000 });
+  const secret = await el.evaluate(SECRET, undefined, { timeout: 10000 });
   if (secret) throw new Error('パスワードと認証コードの欄には入力しません。ユーザー本人がウィンドウで入力してください。');
+  if (a.press_enter && await passwordFilled(pg)) throw new Error(ASK);
   await el.fill(a.text, { timeout: 10000 }); if (a.press_enter) { await el.press('Enter'); await settle(pg); }
   return text(await head(p, await current(p)));
 });
@@ -149,12 +214,12 @@ tool('tabs', 'そのプロファイルのタブを一覧・切替・閉じる。
 });
 
 tool('show_window', 'そのプロファイルのウィンドウを前面に出す。ログインなど、ユーザー本人が操作するときだけ使う。', { profile }, { readOnlyHint: false, destructiveHint: false }, async a => {
-  const p = find(a.profile), pg = await current(p); await pg.bringToFront(); const pid = chromePid(p.id); if (pid) await showApp(pid);
+  const p = find(a.profile), pg = await current(p); await stopGuard(p.id); open.get(p.id).shown = true; await pg.bringToFront(); const pid = chromePid(p.id); if (pid) await showApp(pid);
   return text(await head(p, pg) + '\nウィンドウを前面に出しました。');
 });
 
 tool('hide_window', 'そのプロファイルのウィンドウを隠す。中のページは動き続ける。', { profile }, { readOnlyHint: false, destructiveHint: false }, async a => {
-  const p = find(a.profile); await current(p); const pid = chromePid(p.id); if (pid) await hideApp(pid); return text(`${p.name} を隠しました。`);
+  const p = find(a.profile); await current(p); open.get(p.id).shown = false; const pid = chromePid(p.id); if (pid) await hideApp(pid); return text(`${p.name} を隠しました。`);
 });
 
 tool('close_profile', 'そのプロファイルのウィンドウを閉じる。ログインは残る。', { profile }, { readOnlyHint: false, destructiveHint: false }, async a => {
