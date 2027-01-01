@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 
-export const version = '1.3.0';
+export const version = '1.3.1';
 export function create({ chromium, z, state, BASE, defaults }) {
 const LIST = path.join(BASE, 'profiles.json');
 const START = 'https://seller-jp.tiktok.com/homepage?shop_region=JP';
@@ -28,7 +28,7 @@ const showApp = pid => jxa(APP(pid) + 'a.unhide;a.activateWithOptions(3);1');
 function chromePid(id) { try { return Number(fs.readlinkSync(path.join(BASE, 'profiles', id, 'SingletonLock')).split('-').pop()) || 0; } catch { return 0; } }
 const { open, starting } = state;
 // 見張り役: 操作中はずっと、専用ブラウザが画面に出たらすぐ隠し、使っていたアプリへ戻す。出ていた時間も測る
-const guards = new Map(), stats = new Map(); // id -> 見張り / 直近の実測
+const guards = new Map(), stats = new Map(), births = new Map(); // id -> 見張り / 直近の実測
 const guardCode = (flag, lock) => `ObjC.import('AppKit');
 var ws=$.NSWorkspace.sharedWorkspace,fm=$.NSFileManager.defaultManager;
 function app(p){return $.NSRunningApplication.runningApplicationWithProcessIdentifier(p)}
@@ -75,10 +75,17 @@ async function session(p) {
   if (!starting.has(p.id)) starting.set(p.id, launch(p).finally(() => starting.delete(p.id)));
   return starting.get(p.id);
 }
+// 起動直後の一瞬も見えないように画面の外で開き、隠れてから元の位置へ戻す
+const AWAY = { left: 12000, top: 12000 }, HOME = { left: 80, top: 60, width: 1360, height: 900 };
+async function moveWindow(pg, to) {
+  const c = await pg.context().newCDPSession(pg);
+  try { const w = await c.send('Browser.getWindowForTarget'); if (to) await c.send('Browser.setWindowBounds', { windowId: w.windowId, bounds: to }); return w.bounds; }
+  catch { return null; } finally { await c.detach().catch(() => {}); }
+}
 async function launch(p) {
   const opts = { headless: process.env.SHOP_BROWSER_HEADLESS === '1', chromiumSandbox: process.env.SHOP_BROWSER_NOSANDBOX !== '1', viewport: null,
     // 閉じるとき消える種類のログイン情報も、次に開いたときに引き継ぐ
-    args: ['--window-size=1360,900', '--restore-last-session'],
+    args: ['--window-size=1360,900', ...(OSA ? [`--window-position=${AWAY.left},${AWAY.top}`] : []), '--restore-last-session'],
     // 保存したパスワードとログイン情報は、macOSのキーチェーンの鍵で暗号化する
     ...(process.platform === 'darwin' ? { ignoreDefaultArgs: ['--use-mock-keychain'] } : {}) };
   if (process.env.SHOP_BROWSER_EXE) opts.executablePath = process.env.SHOP_BROWSER_EXE; else opts.channel = 'chrome';
@@ -90,8 +97,10 @@ async function launch(p) {
   }
   // 引き継いだ古いタブは閉じ、1枚だけ残す
   const keep = ctx.pages()[0] || await ctx.newPage();
-  await keep.waitForTimeout(1500);
+  const born = OSA ? await moveWindow(keep) : null;
+  await keep.waitForTimeout(2000);
   for (const t of ctx.pages()) if (t !== keep) await t.close().catch(() => {});
+  if (OSA) { await moveWindow(keep, HOME); if (born) births.set(p.id, `${born.left},${born.top}`); }
   const s = { ctx, page: keep };
   ctx.on('page', pg => { s.page = pg; pg.on('close', () => { if (s.page === pg) s.page = ctx.pages().at(-1); }); });
   ctx.on('close', () => open.delete(p.id));
@@ -145,7 +154,7 @@ const RO = { readOnlyHint: true, openWorldHint: true };
 const ACT = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
 
 tool('list_profiles', 'ショップ別プロファイルの一覧と、いま開いているかを返す。', {}, { readOnlyHint: true }, async () =>
-  text(load().map(p => `${p.name}（${p.id}）: ${open.has(p.id) ? '開いている ' + (open.get(p.id).page?.url() || '') : '閉じている'}${stats.has(p.id) ? ' 画面に出た時間 ' + stats.get(p.id) : ''}`).join('\n') + `\nShop Browser ${version}`));
+  text(load().map(p => `${p.name}（${p.id}）: ${open.has(p.id) ? '開いている ' + (open.get(p.id).page?.url() || '') : '閉じている'}${stats.has(p.id) ? ' 起動位置 ' + (births.get(p.id) || '-') + ' 画面に出た時間 ' + stats.get(p.id) : ''}`).join('\n') + `\nShop Browser ${version}`));
 
 tool('add_profile', '新しいショップ用のプロファイルを追加する。ログインは他と完全に分かれる。', {
   id: z.string().regex(/^[a-z0-9-]{1,30}$/).describe('半角英小文字・数字・ハイフン'), name: z.string().min(1).max(40), start_url: z.string().url().optional(),
@@ -214,7 +223,7 @@ tool('tabs', 'そのプロファイルのタブを一覧・切替・閉じる。
 });
 
 tool('show_window', 'そのプロファイルのウィンドウを前面に出す。ログインなど、ユーザー本人が操作するときだけ使う。', { profile }, { readOnlyHint: false, destructiveHint: false }, async a => {
-  const p = find(a.profile), pg = await current(p); await stopGuard(p.id); open.get(p.id).shown = true; await pg.bringToFront(); const pid = chromePid(p.id); if (pid) await showApp(pid);
+  const p = find(a.profile), pg = await current(p); await stopGuard(p.id); open.get(p.id).shown = true; if (OSA && ((await moveWindow(pg))?.left ?? 0) > 9000) await moveWindow(pg, HOME); await pg.bringToFront(); const pid = chromePid(p.id); if (pid) await showApp(pid);
   return text(await head(p, pg) + '\nウィンドウを前面に出しました。');
 });
 
@@ -223,7 +232,7 @@ tool('hide_window', 'そのプロファイルのウィンドウを隠す。中�
 });
 
 tool('close_profile', 'そのプロファイルのウィンドウを閉じる。ログインは残る。', { profile }, { readOnlyHint: false, destructiveHint: false }, async a => {
-  const p = find(a.profile); if (open.has(p.id)) await open.get(p.id).ctx.close(); return text(`${p.name} を閉じました。ログインは保存されています。`);
+  const p = find(a.profile); if (open.has(p.id)) { const s = open.get(p.id); if (OSA && s.page && !s.page.isClosed()) await moveWindow(s.page, AWAY); await s.ctx.close(); } return text(`${p.name} を閉じました。ログインは保存されています。`);
 });
 return { version, tools };
 }
